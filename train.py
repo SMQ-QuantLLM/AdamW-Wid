@@ -74,7 +74,7 @@ def _apply_forecast(source, model, meta):
     predicted, candidate, _, _ = checkpoint.load(source)
     if candidate.get("kind") != "geometric forecast" or candidate["resumable"]:
         raise ValueError("--feedback-from requires a geometric forecast")
-    for key in ("config", "corpus_id", "progress", "feedback"):
+    for key in ("config", "corpus_id", "progress", "feedback", "loss_register"):
         if candidate.get(key) != meta.get(key):
             raise ValueError(f"Forecast does not match the training checkpoint's {key}")
     report = candidate["forecast"]
@@ -125,6 +125,10 @@ def train(args):
             if not args.resume:
                 raise ValueError("--feedback-from requires --resume with the source checkpoint")
             _apply_forecast(args.feedback_from, model, meta)
+        guided = (
+            meta.get("loss_guidance", True) if args.loss_guidance is None else args.loss_guidance
+        )
+        meta["loss_guidance"] = guided
         cycle = getattr(opt, "feedback_cycle", None)
         if args.feedback_every == 1:
             raise ValueError("--feedback-every requires at least two updates, or 0 to disable")
@@ -145,8 +149,11 @@ def train(args):
             calls = min(calls, args.max_updates)
         projection = None
         if args.forecast_epochs:
-            if args.forecast_epochs <= epochs:
-                raise ValueError("--forecast-epochs is a total beyond --epochs")
+            # A short run can forecast its own epoch even when --epochs defaults to 1.
+            if args.forecast_epochs * steps <= prog["logical"] or calls >= planned_calls(
+                prog["logical"], args.forecast_epochs, steps, cfg
+            ):
+                raise ValueError("--forecast-epochs must be beyond the planned training updates")
             _check_output(forecast_path, args.corpus)
             projection = EpochForecast(calls)
             projection.observe(model, 0, prog["logical"])
@@ -171,7 +178,9 @@ def train(args):
         model.train()
         for call in range(1, calls + 1):
             if cycle:
-                cycle.before_update(model, meta)
+                cycle.before_update(
+                    model, meta, loss_register=opt.loss_register if guided else None
+                )
             epoch, offset = divmod(prog["logical"], steps)
             span = 1 if prog["logical"] < cfg["warmup"] else min(cfg["stride"], steps - offset)
             rows = corpus.block(epoch, offset, span, cfg)
@@ -226,11 +235,19 @@ def train(args):
         )
         print(json.dumps(measured, sort_keys=True), flush=True)
         if projection and not stopped.is_set():
-            report = projection.project(model, prog["logical"], steps * args.forecast_epochs)
+            # Pull the measured field from the published integer, not validation data.
+            register = checkpoint.read_loss_register(path)
+            report = projection.project(
+                model,
+                prog["logical"],
+                steps * args.forecast_epochs,
+                loss_register=register if guided else None,
+            )
             projected = validate(model, validation, cfg, args.device)
             candidate = dict(
                 meta,
                 kind="geometric forecast",
+                loss_register=register,
                 forecast=report,
                 forecast_epochs=args.forecast_epochs,
                 validation_nats=projected,

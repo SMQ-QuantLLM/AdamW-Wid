@@ -11,13 +11,52 @@ from zlib import crc32
 import numpy as np
 import torch
 
+from . import loss as loss_field
 from .corpus import BalancedWindows
-from .forecast import FeedbackCycle
+from .forecast import FeedbackCycle, project_saved
 from .model import ByteLM
 from .optimizer import WidAdamW, groups
 
-MAGIC = b"WAD\x01"
+LEGACY_MAGIC = b"WAD\x01"
+MAGIC = b"WAD\x02"
 U32 = struct.Struct(">I")
+FIELD_BYTES = U32.size + loss_field.SIZE
+
+
+def _field_bytes(register):
+    data = register.to_bytes(loss_field.SIZE, "big")
+    return U32.pack(crc32(data)) + data
+
+
+def _decode_field(field):
+    data = field[U32.size :]
+    if len(field) != FIELD_BYTES or field[: U32.size] != U32.pack(crc32(data)):
+        raise ValueError("Loss register checksum mismatch")
+    return int.from_bytes(data, "big")
+
+
+def read_loss_register(source):
+    """Read the fixed field alone from a path or checkpoint integer. V1 had no field."""
+    if isinstance(source, int):
+        size = (source.bit_length() + 7) // 8
+        if source <= 0 or size < 8:
+            raise ValueError("Not a WidAdamW checkpoint")
+        magic = (source >> (8 * (size - 4))).to_bytes(4, "big")
+        # Mask first to avoid shifting the entire parameter payload.
+        tail = source & ((1 << (8 * (FIELD_BYTES + U32.size))) - 1)
+        field = (tail >> 32).to_bytes(FIELD_BYTES, "big")
+    else:
+        with Path(source).open("rb") as f:
+            magic = f.read(4)
+            size = f.seek(0, 2)
+            if magic == MAGIC and size >= 8 + FIELD_BYTES + U32.size:
+                f.seek(-FIELD_BYTES - U32.size, 2)
+                field = f.read(FIELD_BYTES)
+    if magic == LEGACY_MAGIC:
+        return 0
+    if magic != MAGIC or size < 8 + FIELD_BYTES + U32.size:
+        raise ValueError("Invalid or truncated WidAdamW checkpoint")
+    return _decode_field(field)
 
 
 def optimizer_for(model, cfg):
@@ -36,11 +75,12 @@ def _arrays(model, opt, sampler):
                 yield from snapshot
 
 
-def save(path, model, meta, opt=None, sampler=None):
-    """Publish atomically. A failed or interrupted write leaves the old file intact."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _write(f, model, meta, opt=None, sampler=None):
     record = dict(meta, resumable=opt is not None)
+    register = record.pop("loss_register", 0)
+    if opt is not None:
+        register = opt.loss_register
+    field = _field_bytes(register)
     record.pop("feedback_cycle", None)
     if getattr(opt, "feedback_cycle", None):
         record["feedback_cycle"] = opt.feedback_cycle.description()
@@ -51,20 +91,28 @@ def save(path, model, meta, opt=None, sampler=None):
         separators=(",", ":"),
     ).encode()
     prefix = MAGIC + U32.pack(len(header)) + header
+    f.write(prefix)
+    checksum = crc32(prefix)
+    for tensor in _arrays(model, opt, sampler):
+        array = tensor.detach().cpu().contiguous().numpy().astype("<f4", copy=False)
+        if not np.isfinite(array).all():
+            raise FloatingPointError("Refusing to save a nonfinite checkpoint")
+        buf = memoryview(array).cast("B")
+        f.write(buf)
+        checksum = crc32(buf, checksum)
+    f.write(field)
+    f.write(U32.pack(crc32(field, checksum)))
+
+
+def save(path, model, meta, opt=None, sampler=None):
+    """Publish atomically. A failed or interrupted write leaves the old file intact."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     temp = None
     try:
         with NamedTemporaryFile(dir=path.parent, delete=False) as f:
             temp = Path(f.name)
-            f.write(prefix)
-            checksum = crc32(prefix)
-            for tensor in _arrays(model, opt, sampler):
-                array = tensor.detach().cpu().contiguous().numpy().astype("<f4", copy=False)
-                if not np.isfinite(array).all():
-                    raise FloatingPointError("Refusing to save a nonfinite checkpoint")
-                buf = memoryview(array).cast("B")
-                f.write(buf)
-                checksum = crc32(buf, checksum)
-            f.write(U32.pack(checksum))
+            _write(f, model, meta, opt, sampler)
             f.flush()
             os.fsync(f.fileno())
         os.replace(temp, path)
@@ -86,10 +134,45 @@ def export(source, destination):
     save(destination, model, meta)
 
 
+def _forecast(source, epochs, guided):
+    model, meta, opt, _ = load(source, training=True)
+    progress = meta["progress"]
+    batches = meta["batches_per_epoch"]
+    if epochs is None:
+        epochs = progress["logical"] // batches + 1
+    report = project_saved(model, opt, progress, epochs * batches, guided=guided)
+    meta.update(
+        kind="geometric forecast",
+        forecast=report,
+        forecast_epochs=epochs,
+        validation_nats=None,
+        loss_guidance=guided,
+    )
+    return model, meta
+
+
+def pull_integer(source, *, epochs=None, guided=True):
+    """Forecast from a training checkpoint into a standalone integer in memory."""
+    model, meta = _forecast(source, epochs, guided)
+    with io.BytesIO() as buf:
+        _write(buf, model, meta)
+        return int.from_bytes(buf.getvalue(), "big")
+
+
+def pull(source, destination, *, epochs=None, guided=True):
+    """Read one training integer and write a distinct inference-only forecast."""
+    if Path(destination).exists():
+        raise ValueError(f"Output already exists at {destination}")
+    model, meta = _forecast(source, epochs, guided)
+    save(destination, model, meta)
+    return meta["forecast"]
+
+
 def _header(f):
     first = f.read(8)
-    if len(first) != 8 or first[:4] != MAGIC:
+    if len(first) != 8 or first[:4] not in (LEGACY_MAGIC, MAGIC):
         raise ValueError("Not a WidAdamW checkpoint")
+    field_size = FIELD_BYTES if first[:4] == MAGIC else 0
     (size,) = U32.unpack(first[4:])
     if f.seek(0, 2) < 8 + size + 4:
         raise ValueError("Truncated checkpoint")
@@ -116,10 +199,10 @@ def _header(f):
             raise ValueError("Incomplete forecast feedback history")
         length += n * len(cycle["steps"])
     mark = f.tell()
-    if f.seek(0, 2) != mark + 4 * length + 4:
+    if f.seek(0, 2) != mark + 4 * length + field_size + U32.size:
         raise ValueError("Truncated checkpoint or invalid length")
     f.seek(mark)
-    return meta, crc32(first + header)
+    return meta, crc32(first + header), field_size
 
 
 def _open(source):
@@ -134,7 +217,7 @@ def _open(source):
 def load(source, *, device="cpu", training=False):
     """Read a path or a Python integer. No pickle, external vocabulary or corpus."""
     with _open(source) as f:
-        meta, checksum = _header(f)
+        meta, checksum, field_size = _header(f)
         if training and not meta["resumable"]:
             raise ValueError(
                 "An export or forecast has no optimizer state. Resume the training checkpoint."
@@ -170,7 +253,12 @@ def load(source, *, device="cpu", training=False):
                     raise ValueError("Truncated optimizer state")
                 checksum = crc32(block, checksum)
                 left -= len(block)
-        if f.read(4) != U32.pack(checksum):
+        field = f.read(field_size)
+        if f.read(4) != U32.pack(crc32(field, checksum)):
             raise ValueError("Checkpoint checksum mismatch")
+        register = _decode_field(field) if field_size else 0
+        meta["loss_register"] = register
+        if training:
+            optimizer.loss_register = register
     model.train(training)
     return model, meta, optimizer, sampler

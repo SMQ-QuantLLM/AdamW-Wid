@@ -8,7 +8,7 @@ from pathlib import Path
 
 import torch
 
-from . import checkpoint
+from . import checkpoint, loss
 from .train import DEFAULTS, train
 
 
@@ -54,12 +54,22 @@ def parser():
         help="Also extrapolate an inference-only candidate to this total epoch",
     )
     t.add_argument(
-        "--feedback-from", type=Path, metavar="FORECAST",
+        "--feedback-from",
+        type=Path,
+        metavar="FORECAST",
         help="Resume with this matching forecast's weights and the training checkpoint's AdamW state",
     )
     t.add_argument(
-        "--feedback-every", type=nonnegative, metavar="N",
+        "--feedback-every",
+        type=nonnegative,
+        metavar="N",
         help="Feed a fresh Wid forecast into AdamW after each N gradients (N >= 2, 0 disables)",
+    )
+    t.add_argument(
+        "--loss-guidance",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use measured training loss to guide forecasts and feedback (default on)",
     )
     t.add_argument("--valid", type=Path, help="Separate validation file or directory")
     t.add_argument("--valid-windows", type=positive, default=128)
@@ -99,13 +109,24 @@ def parser():
         "inspect", help="Verify a checkpoint and print its settings and work counts"
     )
     info.add_argument("checkpoint", type=Path)
+    field = sub.add_parser("loss", help="Read just the training loss register")
+    field.add_argument("checkpoint", type=Path)
+    pull = sub.add_parser(
+        "pull", help="Forecast from a training checkpoint without reading the corpus"
+    )
+    pull.add_argument("checkpoint", type=Path)
+    pull.add_argument("--out", type=Path, required=True)
+    pull.add_argument(
+        "--epochs", type=positive, help="Forecast to this total epoch, default next boundary"
+    )
+    pull.add_argument("--loss-guidance", action=argparse.BooleanOptionalAction, default=True)
     export = sub.add_parser("export", help="Write a smaller model integer without optimizer state")
     export.add_argument("checkpoint", type=Path)
     export.add_argument("--out", type=Path, required=True)
     info.set_defaults(device="cpu")
     for cmd in (t, g):
         cmd.add_argument("--device", default="auto", help="auto, cpu, cuda, cuda:0 or mps")
-    for cmd in (t, g, info, export):
+    for cmd in (t, g, info, export, field, pull):
         cmd.add_argument("--threads", type=positive, default=1, help="PyTorch CPU threads")
     return cli
 
@@ -119,12 +140,26 @@ def main():
     try:
         if args.command == "train":
             train(args)
+        elif args.command == "loss":
+            register = checkpoint.read_loss_register(args.checkpoint)
+            print(json.dumps(loss.summary(register), indent=2))
+        elif args.command == "pull":
+            report = checkpoint.pull(
+                args.checkpoint, args.out, epochs=args.epochs, guided=args.loss_guidance
+            )
+            print(
+                f"Saved {args.out} | inference-only forecast to step {report['target_logical']:,}"
+                f" | {report['method']}"
+            )
+            if "loss_guidance" in report:
+                print(json.dumps(report["loss_guidance"], indent=2))
         elif args.command == "export":
             checkpoint.export(args.checkpoint, args.out)
             print(f"Saved inference model {args.out}")
         else:
             model, meta, _, _ = checkpoint.load(args.checkpoint, device=args.device)
             if args.command == "inspect":
+                meta["loss"] = loss.summary(meta.pop("loss_register"))
                 print(json.dumps(meta, indent=2, ensure_ascii=False))
             else:
                 print(f"Loaded {meta['kind']}", file=sys.stderr)

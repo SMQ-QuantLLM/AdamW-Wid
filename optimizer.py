@@ -9,6 +9,8 @@ import torch
 
 from SMQLLM.wid_jump import _coupled_inverse, mpz
 
+from . import loss as loss_field
+
 
 @lru_cache(maxsize=64)
 def wid_powers(rates, span):
@@ -60,6 +62,7 @@ class WidAdamW(torch.optim.AdamW):
         super().__init__(
             params, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, foreach=False
         )
+        self.loss_register = 0
         if (
             not all(math.isfinite(x) for x in (lr, *betas, eps, weight_decay))
             or eps <= 0
@@ -92,17 +95,30 @@ class WidAdamW(torch.optim.AdamW):
                 p.copy_(original)
 
     @torch.no_grad()
-    def step(self, closure=None, *, span=1):
+    def step(self, closure=None, *, span=1, loss=None):
+        """Record one measured scalar per gradient, including multi-batch updates."""
         if not isinstance(span, int) or span < 1:
             raise ValueError("span must be a positive integer")
+        if closure is not None and loss is not None:
+            raise ValueError("Supply a loss or a closure returning the loss")
+        if closure is not None:
+            if span == 1:
+                with torch.enable_grad():
+                    loss = closure()
+            else:
+                loss = self._probe(closure, span)
+        register = self.loss_register
+        if loss is not None:
+            value = loss.detach().item() if isinstance(loss, torch.Tensor) else loss
+            register = loss_field.append(register, value)
         if span == 1:
-            loss = super().step(closure)
+            super().step()
             # A float32 counter stops advancing by one at 2**24 batches.
             for state in self.state.values():
                 if "step" in state and state["step"].dtype != torch.float64:
                     state["step"] = state["step"].double()
+            self.loss_register = register
             return loss
-        loss = self._probe(closure, span) if closure is not None else None
         for group in self.param_groups:
             a, b = group["betas"]
             am, av, decay = kernels(group, span)
@@ -139,6 +155,7 @@ class WidAdamW(torch.optim.AdamW):
                         part.add_(change, alpha=s)
                 else:
                     p.add_(delta, alpha=gain)
+        self.loss_register = register
         return loss
 
 
