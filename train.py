@@ -12,7 +12,7 @@ import torch.nn.functional as F
 
 from . import checkpoint
 from .corpus import BalancedWindows, Corpus, validation_windows
-from .forecast import EpochForecast
+from .forecast import EpochForecast, FeedbackCycle, record_feedback
 from .model import ByteLM
 
 DEFAULTS = {
@@ -69,6 +69,22 @@ def _check_output(path, source, resume=None):
         raise ValueError("Use a .wid extension to keep training data separate from checkpoints")
 
 
+def _apply_forecast(source, model, meta):
+    """Copy forecast weights in place, retaining AdamW's parameter and moment references."""
+    predicted, candidate, _, _ = checkpoint.load(source)
+    if candidate.get("kind") != "geometric forecast" or candidate["resumable"]:
+        raise ValueError("--feedback-from requires a geometric forecast")
+    for key in ("config", "corpus_id", "progress", "feedback"):
+        if candidate.get(key) != meta.get(key):
+            raise ValueError(f"Forecast does not match the training checkpoint's {key}")
+    report = candidate["forecast"]
+    step = meta["progress"]["logical"]
+    if report["observations"][-1] != step or report["target_logical"] <= step:
+        raise ValueError("Forecast does not start from the current logical step")
+    model.load_state_dict(predicted.state_dict())
+    record_feedback(meta, report)
+
+
 def train(args):
     with ExitStack() as stack:
         corpus = stack.enter_context(Corpus(args.corpus))
@@ -105,6 +121,19 @@ def train(args):
                 "progress": {"updates": 0, "logical": 0, "examined": 0, "trained": 0},
             }
         prog = meta["progress"]
+        if args.feedback_from:
+            if not args.resume:
+                raise ValueError("--feedback-from requires --resume with the source checkpoint")
+            _apply_forecast(args.feedback_from, model, meta)
+        cycle = getattr(opt, "feedback_cycle", None)
+        if args.feedback_every == 1:
+            raise ValueError("--feedback-every requires at least two updates, or 0 to disable")
+        every = args.feedback_every
+        if every is None:
+            every = cycle.every if cycle else 0
+        if args.feedback_from or not cycle or cycle.every != every:
+            cycle = FeedbackCycle(every, prog["updates"]) if every else None
+        opt.feedback_cycle = cycle
         batch, ctx = cfg["batch"], cfg["context"]
         steps = corpus.batches(batch, ctx)
         meta["batches_per_epoch"] = steps
@@ -141,6 +170,8 @@ def train(args):
         sum_loss, count = 0.0, 0
         model.train()
         for call in range(1, calls + 1):
+            if cycle:
+                cycle.before_update(model, meta)
             epoch, offset = divmod(prog["logical"], steps)
             span = 1 if prog["logical"] < cfg["warmup"] else min(cfg["stride"], steps - offset)
             rows = corpus.block(epoch, offset, span, cfg)
@@ -178,6 +209,8 @@ def train(args):
                 meta["kind"] = (
                     "measured" if prog["logical"] == prog["updates"] else "block estimate"
                 )
+                if meta.get("feedback", {}).get("count"):
+                    meta["kind"] = "forecast feedback"
                 checkpoint.save(path, model, meta, opt, sampler)
                 print(
                     f"Saved {path} | {meta['kind']} | validation {meta['validation_nats']}",

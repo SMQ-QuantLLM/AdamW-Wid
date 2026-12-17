@@ -12,6 +12,7 @@ import numpy as np
 import torch
 
 from .corpus import BalancedWindows
+from .forecast import FeedbackCycle
 from .model import ByteLM
 from .optimizer import WidAdamW, groups
 
@@ -30,14 +31,21 @@ def _arrays(model, opt, sampler):
             for p in model.parameters():
                 yield opt.state[p][key]
         yield torch.from_numpy(sampler.carry)
+        if getattr(opt, "feedback_cycle", None):
+            for _, snapshot in opt.feedback_cycle.history:
+                yield from snapshot
 
 
 def save(path, model, meta, opt=None, sampler=None):
     """Publish atomically. A failed or interrupted write leaves the old file intact."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    record = dict(meta, resumable=opt is not None)
+    record.pop("feedback_cycle", None)
+    if getattr(opt, "feedback_cycle", None):
+        record["feedback_cycle"] = opt.feedback_cycle.description()
     header = json.dumps(
-        dict(meta, resumable=opt is not None),
+        record,
         sort_keys=True,
         allow_nan=False,
         separators=(",", ":"),
@@ -98,6 +106,15 @@ def _header(f):
     if n != meta["parameters"]:
         raise ValueError("Parameter count disagrees with model dimensions")
     length = (3 * n + len(BalancedWindows().carry)) if meta["resumable"] else n
+    if "feedback_cycle" in meta:
+        cycle = meta["feedback_cycle"]
+        k = cycle["every"]
+        offset = meta["progress"]["updates"] - cycle["start"]
+        if not meta["resumable"] or k < 2 or not 0 < offset <= k:
+            raise ValueError("Invalid forecast feedback history")
+        if len(cycle["steps"]) != sum(i < offset for i in (k % 2, k % 2 + k // 2)):
+            raise ValueError("Incomplete forecast feedback history")
+        length += n * len(cycle["steps"])
     mark = f.tell()
     if f.seek(0, 2) != mark + 4 * length + 4:
         raise ValueError("Truncated checkpoint or invalid length")
@@ -127,6 +144,8 @@ def load(source, *, device="cpu", training=False):
         optimizer = optimizer_for(model, cfg) if training else None
         sampler = BalancedWindows() if training else None
         if training:
+            if "feedback_cycle" in meta:
+                optimizer.feedback_cycle = FeedbackCycle.restore(model, meta["feedback_cycle"])
             for p in model.parameters():
                 optimizer.state[p].update(
                     step=torch.tensor(meta["progress"]["logical"], dtype=torch.float64),
@@ -143,7 +162,8 @@ def load(source, *, device="cpu", training=False):
         # Inference still checks the CRC of any skipped optimizer state.
         remaining = meta["resumable"] and not training
         if remaining:
-            left = 4 * (2 * meta["parameters"] + len(BalancedWindows().carry))
+            snapshots = len(meta.get("feedback_cycle", {}).get("steps", ()))
+            left = 4 * ((2 + snapshots) * meta["parameters"] + len(BalancedWindows().carry))
             while left:
                 block = f.read(min(left, 1 << 20))
                 if not block:

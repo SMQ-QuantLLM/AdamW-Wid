@@ -1,4 +1,4 @@
-"""Optional long-horizon inference candidate, separate from measured training."""
+"""Geometric weight forecasts for export or feedback into the next AdamW update."""
 
 from fractions import Fraction
 
@@ -45,7 +45,7 @@ class EpochForecast:
 
     @torch.no_grad()
     def project(self, model, step, target):
-        """Modify only after the resumable state is saved. Return projection diagnostics."""
+        """Apply the forecast in place without replacing the parameter objects."""
         (t0, first), (t1, middle) = self.history
         if not t0 < t1 < step < target:
             raise ValueError("Forecast target must be beyond the measured updates")
@@ -62,3 +62,46 @@ class EpochForecast:
                 p.add_(y.reshape(p.shape).to(p), alpha=gain)
             predicted[name] = {"rate": float(rate), "gain": gain}
         return {"target_logical": target, "observations": [t0, t1, step], "tensors": predicted}
+
+
+def record_feedback(meta, report):
+    step = meta["progress"]["logical"]
+    meta["feedback"] = {
+        "count": meta.get("feedback", {}).get("count", 0) + 1,
+        "last_step": step,
+        "target_logical": report["target_logical"],
+    }
+    print(f"Applied forecast for step {report['target_logical']:,} at step {step:,}.", flush=True)
+
+
+class FeedbackCycle(EpochForecast):
+    """Take two snapshots per cycle and project one observed interval forward."""
+
+    def __init__(self, every, start):
+        super().__init__(every)
+        self.every = every
+        self.start = start
+
+    def before_update(self, model, meta):
+        progress = meta["progress"]
+        offset = progress["updates"] - self.start
+        step = progress["logical"]
+        if offset == self.every:
+            # Feed the prediction back only when another real update will follow.
+            interval = step - self.history[-1][0]
+            report = self.project(model, step, step + interval)
+            record_feedback(meta, report)
+            self.history.clear()
+            self.start = progress["updates"]
+            offset = 0
+        self.observe(model, offset, step)
+
+    def description(self):
+        return {"every": self.every, "start": self.start, "steps": [t for t, _ in self.history]}
+
+    @classmethod
+    def restore(cls, model, spec):
+        cycle = cls(spec["every"], spec["start"])
+        for t in spec["steps"]:
+            cycle.history.append((t,[torch.empty_like(p,device="cpu") for p in model.parameters()]))
+        return cycle

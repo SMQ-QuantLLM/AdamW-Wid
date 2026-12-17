@@ -53,6 +53,14 @@ def parser():
         type=positive,
         help="Also extrapolate an inference-only candidate to this total epoch",
     )
+    t.add_argument(
+        "--feedback-from", type=Path, metavar="FORECAST",
+        help="Resume with this matching forecast's weights and the training checkpoint's AdamW state",
+    )
+    t.add_argument(
+        "--feedback-every", type=nonnegative, metavar="N",
+        help="Feed a fresh Wid forecast into AdamW after each N gradients (N >= 2, 0 disables)",
+    )
     t.add_argument("--valid", type=Path, help="Separate validation file or directory")
     t.add_argument("--valid-windows", type=positive, default=128)
     t.add_argument(
